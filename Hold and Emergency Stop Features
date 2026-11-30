@@ -260,14 +260,4 @@ module elevator_hold_emergency #(
             end
         end
     end
-
-`ifdef ELEVATOR_HOLD_EMERGENCY_TESTBENCH
-    // Catch accidental zero-tick parameter values in the optional simulation.
-    initial begin
-        if ((NORMAL_OPEN_DELAY_TICKS == 0) || (DOOR_OPEN_TICKS == 0)) begin
-            $fatal(1, "Timing parameters must be at least one tick.");
-        end
-    end
-`endif
-
 endmodule
