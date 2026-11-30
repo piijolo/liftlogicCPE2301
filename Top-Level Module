@@ -1,0 +1,234 @@
+`timescale 1ns / 1ps
+//////////////////////////////////////////////////////////////////////////////////
+// Module Name: elevator_top   (set as the TOP module in Vivado)
+// Target:      Digilent Basys 3 (xc7a35tcpg236-1), 100 MHz clock
+//
+// I/O names (from LiftLogic_Logic.pdf):
+//   Inputs
+//     IFS[1:0]  Switches 0-1  cabin floor select, binary 00=1 01=2 10=3 11=4
+//     BTI       BTNC          person inside: request the floor on IFS
+//     EFS[3:0]  Switches 2-5  hall-call floor select (EFS[0]=F1 ... EFS[3]=F4)
+//     BTU       BTNU          hall call UP   for the floor(s) selected on EFS
+//     BTD       BTND          hall call DOWN for the floor(s) selected on EFS
+//     ES        Switch 6      emergency stop (finish at next floor, doors open)
+//     BTH       BTNL          door hold
+//     BTR       BTNR          reset
+//   Outputs (internal signals, driven to the board through led / seg / an)
+//     MV  movement      Seven-Segment Display 1, LED 4-5
+//     CF  current floor Seven-Segment Display 2, LED 0-3
+//     FF  future floor  Seven-Segment Display 3
+//     DS  door status   Seven-Segment Display 4
+//
+//   Extra LEDs (not in the spec, for debugging; can be removed):
+//   led[11:8] floors with any pending request
+//   led[14]   doors open
+//   led[15]   emergency active
+//////////////////////////////////////////////////////////////////////////////////
+module elevator_top #(
+    parameter int unsigned CLK_HZ                  = 100_000_000,
+    parameter int unsigned TICK_DIV                = CLK_HZ,        // clocks per "second"
+    parameter int unsigned DEBOUNCE_CYCLES         = CLK_HZ / 100,  // 10 ms
+    parameter int unsigned FLOOR_TRAVEL_TICKS      = 2,             // s per floor
+    parameter int unsigned NORMAL_OPEN_DELAY_TICKS = 2,             // s before doors open
+    parameter int unsigned DOOR_OPEN_TICKS         = 5,             // s doors stay open
+    parameter int unsigned REFRESH_BITS            = 18
+) (
+    input  logic        clk,
+    input  logic [1:0]  IFS,     // switches 0-1
+    input  logic [3:0]  EFS,     // switches 2-5
+    input  logic        ES,      // switch 6
+    input  logic        BTI,     // center button
+    input  logic        BTU,     // up button
+    input  logic        BTD,     // down button
+    input  logic        BTH,     // left button
+    input  logic        BTR,     // right button
+    output logic [15:0] led,
+    output logic [6:0]  seg,
+    output logic        dp,
+    output logic [3:0]  an
+);
+
+    // -------------------------------------------------------------------------
+    // Power-on reset (FPGA registers load their initial value at configuration)
+    // -------------------------------------------------------------------------
+    logic [3:0] por_sr = 4'hF;
+    logic       por;
+    always_ff @(posedge clk) por_sr <= {por_sr[2:0], 1'b0};
+    assign por = por_sr[3];
+
+    // -------------------------------------------------------------------------
+    // Synchronize + debounce every physical input
+    // -------------------------------------------------------------------------
+    logic [1:0] IFS_db;
+    logic [3:0] EFS_db;
+    logic       ES_db, BTI_db, BTU_db, BTD_db, BTH_db, BTR_db;
+
+    debouncer #(.WIDTH(5), .CYCLES(DEBOUNCE_CYCLES)) u_db_btn (
+        .clk (clk),
+        .din ({BTR,    BTH,    BTD,    BTU,    BTI}),
+        .dout({BTR_db, BTH_db, BTD_db, BTU_db, BTI_db})
+    );
+
+    debouncer #(.WIDTH(7), .CYCLES(DEBOUNCE_CYCLES)) u_db_sw (
+        .clk (clk),
+        .din ({ES,    EFS,    IFS}),
+        .dout({ES_db, EFS_db, IFS_db})
+    );
+
+    // BTR resets the whole system: requests cleared, car back to floor 1,
+    // doors closed.
+    logic sys_rst;
+    assign sys_rst = por | BTR_db;
+
+    // -------------------------------------------------------------------------
+    // 1-second clock enable
+    // -------------------------------------------------------------------------
+    logic tick_1s;
+    tick_1s #(.DIV(TICK_DIV)) u_tick_1s (
+        .clk (clk),
+        .rst (sys_rst),
+        .tick(tick_1s)
+    );
+
+    // -------------------------------------------------------------------------
+    // Input controller (team's module)
+    // -------------------------------------------------------------------------
+    logic [1:0] cabin_floor;
+    logic       cabin_request_pulse;
+    logic [3:0] hall_up_pulse, hall_down_pulse;
+    logic       emergency_level, hold_level, reset_pulse;
+
+    input_controller u_inputs (
+        .clk                (clk),
+        .reset              (por),
+        .IF_sw              (IFS_db),
+        .BT_center          (BTI_db),
+        .OF_sw              (EFS_db),
+        .BT_up              (BTU_db),
+        .BT_down            (BTD_db),
+        .emergency_sw       (ES_db),
+        .BT_hold            (BTH_db),
+        .BT_reset           (BTR_db),
+        .cabin_floor        (cabin_floor),
+        .cabin_request_pulse(cabin_request_pulse),
+        .hall_up_pulse      (hall_up_pulse),
+        .hall_down_pulse    (hall_down_pulse),
+        .emergency_active   (emergency_level),
+        .hold_active        (hold_level),
+        .reset_pulse        (reset_pulse)
+    );
+
+    // -------------------------------------------------------------------------
+    // Request manager (team's module)
+    // -------------------------------------------------------------------------
+    logic       service_valid;
+    logic [1:0] service_floor;
+    logic       clear_cabin_request, clear_up_request, clear_down_request;
+    logic [3:0] cabin_pending, hall_up_pending, hall_down_pending;
+    logic       any_request;
+
+    request_manager u_requests (
+        .clk                (clk),
+        .rst                (sys_rst),
+        .reset_pulse        (reset_pulse),
+        .cabin_floor        (cabin_floor),
+        .cabin_request_pulse(cabin_request_pulse),
+        .hall_up_pulse      (hall_up_pulse),
+        .hall_down_pulse    (hall_down_pulse),
+        .service_valid      (service_valid),
+        .service_floor      (service_floor),
+        .clear_cabin_request(clear_cabin_request),
+        .clear_up_request   (clear_up_request),
+        .clear_down_request (clear_down_request),
+        .cabin_pending      (cabin_pending),
+        .hall_up_pending    (hall_up_pending),
+        .hall_down_pending  (hall_down_pending),
+        .any_request        (any_request)
+    );
+
+    // -------------------------------------------------------------------------
+    // Door hold + emergency stop (team's module)
+    // -------------------------------------------------------------------------
+    logic car_moving, normal_stop_pulse, emergency_floor_reached_pulse;
+    logic DS;   // door status: 1 = open
+    logic emergency_active, emergency_stop_at_next_floor, dispatch_inhibit;
+
+    elevator_hold_emergency #(
+        .NORMAL_OPEN_DELAY_TICKS(NORMAL_OPEN_DELAY_TICKS),
+        .DOOR_OPEN_TICKS        (DOOR_OPEN_TICKS)
+    ) u_hold_emerg (
+        .clk                          (clk),
+        .reset                        (sys_rst),
+        .tick_1s                      (tick_1s),
+        .hold_btn_clean               (hold_level),
+        .emergency_sw_clean           (emergency_level),
+        .car_moving                   (car_moving),
+        .normal_stop_pulse            (normal_stop_pulse),
+        .emergency_floor_reached_pulse(emergency_floor_reached_pulse),
+        .doors_open                   (DS),
+        .emergency_active             (emergency_active),
+        .emergency_stop_at_next_floor (emergency_stop_at_next_floor),
+        .dispatch_inhibit             (dispatch_inhibit)
+    );
+
+    // -------------------------------------------------------------------------
+    // Main movement FSM
+    // -------------------------------------------------------------------------
+    logic [1:0] CF;         // current floor, 0-3 = floors 1-4
+    logic [1:0] MV;         // movement: MV[0] = up, MV[1] = down
+    logic [1:0] FF;         // future floor (next stop)
+    logic       FF_valid;   // 0 = nothing queued
+
+    elevator_fsm #(.FLOOR_TRAVEL_TICKS(FLOOR_TRAVEL_TICKS)) u_fsm (
+        .clk                          (clk),
+        .rst                          (sys_rst),
+        .tick_1s                      (tick_1s),
+        .cabin_pending                (cabin_pending),
+        .hall_up_pending              (hall_up_pending),
+        .hall_down_pending            (hall_down_pending),
+        .doors_open                   (DS),
+        .emergency_stop_at_next_floor (emergency_stop_at_next_floor),
+        .dispatch_inhibit             (dispatch_inhibit),
+        .car_moving                   (car_moving),
+        .normal_stop_pulse            (normal_stop_pulse),
+        .emergency_floor_reached_pulse(emergency_floor_reached_pulse),
+        .service_valid                (service_valid),
+        .service_floor                (service_floor),
+        .clear_cabin_request          (clear_cabin_request),
+        .clear_up_request             (clear_up_request),
+        .clear_down_request           (clear_down_request),
+        .CF                           (CF),
+        .MV                           (MV),
+        .FF                           (FF),
+        .FF_valid                     (FF_valid)
+    );
+
+    // -------------------------------------------------------------------------
+    // Seven-segment display
+    // -------------------------------------------------------------------------
+    elevator_display #(.REFRESH_BITS(REFRESH_BITS)) u_display (
+        .clk     (clk),
+        .rst     (sys_rst),
+        .MV      (MV),
+        .CF      (CF),
+        .FF      (FF),
+        .FF_valid(FF_valid),
+        .DS      (DS),
+        .seg     (seg),
+        .an      (an),
+        .dp      (dp)
+    );
+
+    // -------------------------------------------------------------------------
+    // LEDs
+    // -------------------------------------------------------------------------
+    always_comb begin
+        led        = '0;
+        led[3:0]   = 4'b0001 << CF;              // CF -> L0-L3: current floor
+        led[5:4]   = MV;                         // MV -> L4: up, L5: down
+        led[11:8]  = cabin_pending | hall_up_pending | hall_down_pending;
+        led[14]    = DS;
+        led[15]    = emergency_active;
+    end
+
+endmodule
