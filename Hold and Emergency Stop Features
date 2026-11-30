@@ -1,0 +1,273 @@
+`timescale 1ns / 1ps
+`default_nettype none
+
+// -----------------------------------------------------------------------------
+// Elevator Hold + Emergency Stop controller
+//
+// This module deliberately does NOT own the current floor, direction, motor,
+// or request queue.  Those belong in the larger elevator movement FSM.
+//
+// Connect this module as follows:
+//   1. Pulse normal_stop_pulse when the normal movement FSM has stopped at a
+//      requested floor.  The module waits NORMAL_OPEN_DELAY_TICKS, then opens.
+//   2. While emergency_stop_at_next_floor is high, the movement FSM must keep
+//      its current direction and make its *next* floor boundary its stop.
+//      It must not reverse or abruptly stop between floors.
+//   3. When that next floor is reached and the car has stopped, pulse
+//      emergency_floor_reached_pulse for one clk cycle.
+//
+// Timing inputs are clock-enables, not new clocks.  If tick_1s is a one-clk
+// pulse every second, the defaults mean:
+//   - Normal arrival: wait 2 seconds, then open the doors.
+//   - Normal/emergency-release doors: close after 5 seconds.
+//
+// IMPORTANT: hold_btn_clean and emergency_sw_clean must already be
+// synchronized to clk.  hold_btn_clean should also be debounced because it is
+// a Basys 3 pushbutton.  A raw BTNL signal should not connect here directly.
+// -----------------------------------------------------------------------------
+module elevator_hold_emergency #(
+    parameter int unsigned NORMAL_OPEN_DELAY_TICKS = 2,
+    parameter int unsigned DOOR_OPEN_TICKS         = 5,
+
+    // Default = 0 because the stated emergency requirement says the doors
+    // close after a fixed time once the emergency switch is released.
+    // Set to 1 only if the team wants a newly pressed Hold button to extend
+    // the post-emergency open interval too.
+    parameter bit HOLD_EXTENDS_POST_EMERGENCY = 1'b0
+) (
+    input  logic clk,
+    input  logic reset,
+
+    // One-clk-wide timing enable (for example, one pulse per second).
+    input  logic tick_1s,
+
+    // Cleaned-up physical inputs.
+    input  logic hold_btn_clean,
+    input  logic emergency_sw_clean,
+
+    // Inputs from the larger movement / dispatch FSM.
+    input  logic car_moving,
+    input  logic normal_stop_pulse,
+    input  logic emergency_floor_reached_pulse,
+
+    // Door status for the LED and seven-segment logic you add later.
+    output logic doors_open,
+
+    // Outputs to the larger movement / dispatch FSM.
+    output logic emergency_active,
+    output logic emergency_stop_at_next_floor,
+    output logic dispatch_inhibit
+);
+
+    // Both timing parameters must be at least 1.
+    localparam int unsigned OPEN_DELAY_COUNT_W =
+        (NORMAL_OPEN_DELAY_TICKS <= 1) ? 1 : $clog2(NORMAL_OPEN_DELAY_TICKS);
+    localparam int unsigned DOOR_DWELL_COUNT_W =
+        (DOOR_OPEN_TICKS <= 1) ? 1 : $clog2(DOOR_OPEN_TICKS);
+
+    typedef enum logic [2:0] {
+        DOORS_CLOSED,
+        WAIT_TO_OPEN,
+        DOORS_OPEN,
+        EMERGENCY_TRAVEL,
+        EMERGENCY_OPEN
+    } state_t;
+
+    state_t state, next_state;
+
+    logic [OPEN_DELAY_COUNT_W-1:0] open_delay_count;
+    logic [DOOR_DWELL_COUNT_W-1:0] door_dwell_count;
+
+    logic hold_btn_clean_q;
+    logic hold_active;
+    logic hold_pressed_edge;
+    logic hold_eligible;
+    logic hold_effective;
+    logic open_delay_elapsed;
+    logic door_dwell_elapsed;
+
+    // A Hold press is accepted only when the doors were already open.  This
+    // prevents a button held while the car is moving/closed from affecting the
+    // next door opening; the user must release and press it after the doors
+    // have opened.
+    assign hold_pressed_edge = hold_btn_clean & ~hold_btn_clean_q;
+    assign hold_eligible = (state == DOORS_OPEN) ||
+                           (HOLD_EXTENDS_POST_EMERGENCY &&
+                            (state == EMERGENCY_OPEN) &&
+                            !emergency_sw_clean);
+    assign hold_effective = hold_eligible && hold_btn_clean &&
+                            (hold_active || hold_pressed_edge);
+
+    assign open_delay_elapsed =
+        (open_delay_count == NORMAL_OPEN_DELAY_TICKS - 1);
+    assign door_dwell_elapsed =
+        (door_dwell_count == DOOR_OPEN_TICKS - 1);
+
+    assign doors_open = (state == DOORS_OPEN) || (state == EMERGENCY_OPEN);
+
+    // Include the raw cleaned emergency level so the movement FSM sees the
+    // request on the same clock it is asserted, rather than one clk later.
+    assign emergency_active = (state == EMERGENCY_TRAVEL) ||
+                              (state == EMERGENCY_OPEN) ||
+                              emergency_sw_clean;
+
+    // This is a "finish the current direction at the next floor" request,
+    // NOT a motor-kill signal.  The movement FSM must not use it to stop
+    // between floors.
+    assign emergency_stop_at_next_floor = (state == EMERGENCY_TRAVEL) ||
+                                           (emergency_sw_clean && car_moving);
+
+    // Do not discard queued calls; simply prevent the dispatcher from
+    // launching/servicing a new normal trip until emergency recovery finishes.
+    assign dispatch_inhibit = emergency_active;
+
+    // -------------------------------------------------------------------------
+    // State transitions
+    // -------------------------------------------------------------------------
+    always_comb begin
+        next_state = state;
+
+        case (state)
+            DOORS_CLOSED: begin
+                if (emergency_sw_clean) begin
+                    if (car_moving)
+                        next_state = EMERGENCY_TRAVEL;
+                    else
+                        next_state = EMERGENCY_OPEN;
+                end
+                else if (normal_stop_pulse) begin
+                    next_state = WAIT_TO_OPEN;
+                end
+            end
+
+            WAIT_TO_OPEN: begin
+                // E-stop has priority over the normal arrival delay.
+                if (emergency_sw_clean) begin
+                    if (car_moving)
+                        next_state = EMERGENCY_TRAVEL;
+                    else
+                        next_state = EMERGENCY_OPEN;
+                end
+                else if (tick_1s && open_delay_elapsed) begin
+                    next_state = DOORS_OPEN;
+                end
+            end
+
+            DOORS_OPEN: begin
+                // This makes the switch win even if the normal close timer
+                // expires on the very same clock.
+                if (emergency_sw_clean) begin
+                    next_state = EMERGENCY_OPEN;
+                end
+                else if (!hold_effective && tick_1s && door_dwell_elapsed) begin
+                    next_state = DOORS_CLOSED;
+                end
+            end
+
+            EMERGENCY_TRAVEL: begin
+                // Deliberately ignore a release here.  Once an E-stop has
+                // begun during movement, safely finish at the next floor.
+                if (emergency_floor_reached_pulse) begin
+                    next_state = EMERGENCY_OPEN;
+                end
+            end
+
+            EMERGENCY_OPEN: begin
+                // Switch high = keep doors open indefinitely.
+                if (emergency_sw_clean) begin
+                    next_state = EMERGENCY_OPEN;
+                end
+                // With the default parameter, this is false and the post-
+                // emergency close interval is always a fixed length.
+                else if (HOLD_EXTENDS_POST_EMERGENCY && hold_effective) begin
+                    next_state = EMERGENCY_OPEN;
+                end
+                else if (tick_1s && door_dwell_elapsed) begin
+                    next_state = DOORS_CLOSED;
+                end
+            end
+
+            default: begin
+                next_state = DOORS_CLOSED;
+            end
+        endcase
+    end
+
+    // -------------------------------------------------------------------------
+    // State, input-history, and timer registers
+    // -------------------------------------------------------------------------
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            state            <= DOORS_CLOSED;
+            open_delay_count <= '0;
+            door_dwell_count <= '0;
+            hold_btn_clean_q <= 1'b0;
+            hold_active      <= 1'b0;
+        end
+        else begin
+            state            <= next_state;
+            hold_btn_clean_q <= hold_btn_clean;
+
+            // Capture Hold only after a fresh press while a door is already
+            // open.  Releasing it gives a full new dwell interval because the
+            // counter is kept at zero while it is held.
+            if (!hold_eligible || emergency_sw_clean) begin
+                hold_active <= 1'b0;
+            end
+            else if (!hold_btn_clean) begin
+                hold_active <= 1'b0;
+            end
+            else if (hold_pressed_edge) begin
+                hold_active <= 1'b1;
+            end
+
+            // A state transition always begins its next timing interval at 0.
+            if (state != next_state) begin
+                open_delay_count <= '0;
+                door_dwell_count <= '0;
+            end
+            else begin
+                case (state)
+                    WAIT_TO_OPEN: begin
+                        door_dwell_count <= '0;
+                        if (tick_1s && !open_delay_elapsed) begin
+                            open_delay_count <= open_delay_count + 1'b1;
+                        end
+                    end
+
+                    DOORS_OPEN,
+                    EMERGENCY_OPEN: begin
+                        open_delay_count <= '0;
+
+                        // Emergency high always holds the doors.  In the
+                        // normal OPEN state, Hold resets the timer while it is
+                        // actively held.  In EMERGENCY_OPEN, it does so only
+                        // if HOLD_EXTENDS_POST_EMERGENCY was enabled.
+                        if (((state == EMERGENCY_OPEN) && emergency_sw_clean) ||
+                            hold_effective) begin
+                            door_dwell_count <= '0;
+                        end
+                        else if (tick_1s && !door_dwell_elapsed) begin
+                            door_dwell_count <= door_dwell_count + 1'b1;
+                        end
+                    end
+
+                    default: begin
+                        open_delay_count <= '0;
+                        door_dwell_count <= '0;
+                    end
+                endcase
+            end
+        end
+    end
+
+`ifdef ELEVATOR_HOLD_EMERGENCY_TESTBENCH
+    // Catch accidental zero-tick parameter values in the optional simulation.
+    initial begin
+        if ((NORMAL_OPEN_DELAY_TICKS == 0) || (DOOR_OPEN_TICKS == 0)) begin
+            $fatal(1, "Timing parameters must be at least one tick.");
+        end
+    end
+`endif
+
+endmodule
