@@ -1,1 +1,81 @@
+`timescale 1ns / 1ps
+//////////////////////////////////////////////////////////////////////////////////
+// Support modules for the Basys 3 elevator:
+//   debouncer        - 2-FF synchronizer + counter debounce (buttons & switches)
+//   tick_1s          - one-clock-wide pulse every DIV clocks (1 per second)
+// The seven-segment driver is in seven_segment_display.sv.
+//////////////////////////////////////////////////////////////////////////////////
 
+// -----------------------------------------------------------------------------
+// debouncer: output follows the input only after it has been stable for
+// CYCLES clocks.  10 ms at 100 MHz = 1_000_000 cycles.
+// -----------------------------------------------------------------------------
+module debouncer #(
+    parameter int unsigned WIDTH  = 1,
+    parameter int unsigned CYCLES = 1_000_000
+) (
+    input  logic             clk,
+    input  logic [WIDTH-1:0] din,
+    output logic [WIDTH-1:0] dout
+);
+    localparam int unsigned CW = (CYCLES <= 1) ? 1 : $clog2(CYCLES + 1);
+
+    (* ASYNC_REG = "TRUE" *) logic [WIDTH-1:0] sync1 = '0;
+    (* ASYNC_REG = "TRUE" *) logic [WIDTH-1:0] sync2 = '0;
+
+    always_ff @(posedge clk) begin
+        sync1 <= din;
+        sync2 <= sync1;
+    end
+
+    genvar i;
+    generate
+        for (i = 0; i < WIDTH; i++) begin : g_bit
+            logic [CW-1:0] cnt = '0;
+            logic          q   = 1'b0;
+
+            always_ff @(posedge clk) begin
+                if (sync2[i] == q)
+                    cnt <= '0;
+                else if (cnt == CW'(CYCLES - 1)) begin
+                    q   <= sync2[i];
+                    cnt <= '0;
+                end
+                else
+                    cnt <= cnt + 1'b1;
+            end
+
+            assign dout[i] = q;
+        end
+    endgenerate
+endmodule
+
+
+// -----------------------------------------------------------------------------
+// tick_1s: clock-enable pulse once per second, NOT a derived clock.
+// -----------------------------------------------------------------------------
+module tick_1s #(
+    parameter int unsigned DIV = 100_000_000   // 1 s at 100 MHz
+) (
+    input  logic clk,
+    input  logic rst,
+    output logic tick
+);
+    localparam int unsigned W = (DIV <= 1) ? 1 : $clog2(DIV);
+    logic [W-1:0] cnt;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            cnt  <= '0;
+            tick <= 1'b0;
+        end
+        else if (cnt == W'(DIV - 1)) begin
+            cnt  <= '0;
+            tick <= 1'b1;
+        end
+        else begin
+            cnt  <= cnt + 1'b1;
+            tick <= 1'b0;
+        end
+    end
+endmodule
