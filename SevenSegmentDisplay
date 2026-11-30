@@ -1,1 +1,99 @@
+`timescale 1ns / 1ps
+//////////////////////////////////////////////////////////////////////////////////
+// Module Name: elevator_display
+// File:        seven_segment_display.sv
+// Target:      Digilent Basys 3 4-digit seven-segment display
+//
+// Shows [MV][CF][FF][DS], e.g. U13C = going up, at floor 1, next stop 3,
+// doors closed.  The four digits share one set of segment pins, so the
+// module lights one digit at a time and cycles through them fast enough
+// (~381 Hz frame at 100 MHz) that all four appear lit together.
+//////////////////////////////////////////////////////////////////////////////////
 
+// -----------------------------------------------------------------------------
+// elevator_display
+//
+// an[3:0] are the digit enables (anodes), active-low: a 0 turns that digit on.
+// Digit layout, left to right (an[3] is the leftmost digit on the Basys 3):
+//     Display 1  an[3]: MV  movement      U / d   ('-' when idle)
+//     Display 2  an[2]: CF  current floor 1-4
+//     Display 3  an[1]: FF  future floor  1-4     ('-' when nothing is queued)
+//     Display 4  an[0]: DS  door status   O / C
+// To use a different order, only change the case statement marked "DIGIT ORDER".
+//
+// Basys 3 segments are active-low, seg[6:0] = {g,f,e,d,c,b,a}.
+// -----------------------------------------------------------------------------
+module elevator_display #(
+    parameter int unsigned REFRESH_BITS = 18   // 100 MHz / 2^18 = ~381 Hz frame
+) (
+    input  logic       clk,
+    input  logic       rst,
+    input  logic [1:0] MV,         // MV[0] = up, MV[1] = down
+    input  logic [1:0] CF,         // current floor, 0-3 = floors 1-4
+    input  logic [1:0] FF,         // future floor,  0-3 = floors 1-4
+    input  logic       FF_valid,   // 0 = no future floor, show '-'
+    input  logic       DS,         // door status: 1 = open, 0 = closed
+    output logic [6:0] seg,
+    output logic [3:0] an,
+    output logic       dp
+);
+    // -------------------------------------------------------------------------
+    // 1. DECODING: turn a value into a segment pattern
+    //
+    // Segment patterns (0 = segment ON), bit order {g,f,e,d,c,b,a}:
+    //   1 = 7'b1111001    2 = 7'b0100100    3 = 7'b0110000    4 = 7'b0011001
+    //   U = 7'b1000001    d = 7'b0100001    O = 7'b1000000    C = 7'b1000110
+    //   - = 7'b0111111
+
+    function automatic logic [6:0] floor_char(input logic [1:0] f);
+        case (f)
+            2'd0:    return 7'b1111001;  // 1
+            2'd1:    return 7'b0100100;  // 2
+            2'd2:    return 7'b0110000;  // 3
+            default: return 7'b0011001;  // 4
+        endcase
+    endfunction
+
+    // -------------------------------------------------------------------------
+    // 2. MULTIPLEXING: refresh counter
+    //
+    // Free-running counter; its top two bits pick which digit is lit.
+    // The four digits share the seg pins, so only one is on at a time.
+    logic [REFRESH_BITS-1:0] refresh;
+
+    always_ff @(posedge clk) begin
+        if (rst) refresh <= '0;
+        else     refresh <= refresh + 1'b1;
+    end
+
+    // -------------------------------------------------------------------------
+    // 3. DIGIT CONTENT: turn on one digit (an) and choose what it shows (seg)
+    // -------------------------------------------------------------------------
+    always_comb begin
+        dp = 1'b1;   // decimal points off
+
+        // ---- DIGIT ORDER ----
+        case (refresh[REFRESH_BITS-1:REFRESH_BITS-2])
+            2'd3: begin                         // Display 1 (leftmost): MV
+                an = 4'b0111;
+                if (MV[0])         seg = 7'b1000001;   // U
+                else if (MV[1])    seg = 7'b0100001;   // d
+                else               seg = 7'b0111111;   // -
+            end
+            2'd2: begin                         // Display 2: CF
+                an  = 4'b1011;
+                seg = floor_char(CF);
+            end
+            2'd1: begin                         // Display 3: FF, or -
+                an = 4'b1101;
+                if (FF_valid)      seg = floor_char(FF);
+                else               seg = 7'b0111111;   // -
+            end
+            default: begin                      // Display 4 (rightmost): DS
+                an = 4'b1110;
+                if (DS)            seg = 7'b1000000;   // O
+                else               seg = 7'b1000110;   // C
+            end
+        endcase
+    end
+endmodule
