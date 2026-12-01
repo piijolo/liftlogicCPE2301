@@ -1,0 +1,225 @@
+`timescale 1ns / 1ps
+// Self-checking testbench for elevator_top.
+// Time is scaled down: 1 "second" = 20 clocks, debounce = 3 clocks.
+module tb_elevator_top;
+
+    localparam int TICK = 20;
+
+    logic        clk = 0;
+    logic [1:0]  IFS = '0;
+    logic [3:0]  EFS = '0;
+    logic        ES  = 0;
+    logic        BTI = 0, BTU = 0, BTD = 0, BTH = 0, BTR = 0;
+    logic [15:0] led;
+    logic [6:0]  seg;
+    logic        dp;
+    logic [3:0]  an;
+
+    always #5 clk = ~clk;
+
+    elevator_top #(
+        .CLK_HZ         (100),
+        .TICK_DIV       (TICK),
+        .DEBOUNCE_CYCLES(3),
+        .REFRESH_BITS   (4)
+    ) dut (.*);
+
+    int errors = 0;
+    int stops[$];
+
+    // Log every floor the car stops to serve, and emergency arrivals
+    always @(posedge clk) begin
+        if (dut.normal_stop_pulse) begin
+            $display("%8t  STOP   at floor %0d  (cabin=%b up=%b down=%b)", $time,
+                     dut.CF + 1, dut.cabin_pending, dut.hall_up_pending,
+                     dut.hall_down_pending);
+            stops.push_back(dut.CF + 1);
+        end
+    end
+
+    always @(posedge dut.DS)  $display("%8t  doors OPEN   at floor %0d", $time, dut.CF + 1);
+    always @(negedge dut.DS)  $display("%8t  doors CLOSED at floor %0d", $time, dut.CF + 1);
+    always @(posedge dut.car_moving)  $display("%8t  depart floor %0d going %s", $time,
+                                               dut.CF + 1, dut.MV[0] ? "UP" : "DOWN");
+
+    task automatic check(input bit cond, input string msg);
+        if (!cond) begin
+            errors++;
+            $display("%8t  ** FAIL: %s", $time, msg);
+        end
+        else
+            $display("%8t  pass: %s", $time, msg);
+    endtask
+
+    task automatic wait_clks(input int n);
+        repeat (n) @(posedge clk);
+    endtask
+
+    typedef enum {BC, BU, BD, BL, BR} btn_t;
+    task automatic press(input btn_t b);
+        case (b) BC: BTI = 1; BU: BTU = 1; BD: BTD = 1; BL: BTH = 1; BR: BTR = 1; endcase
+        wait_clks(10);
+        {BTI, BTU, BTD, BTH, BTR} = '0;
+        wait_clks(10);
+    endtask
+
+    task automatic wait_idle(input int timeout_s = 60);
+        int t = 0;
+        // idle = stopped, doors closed, no requests, no emergency
+        while ((dut.any_request || dut.car_moving || dut.DS ||
+                dut.u_fsm.state != 3'd0) && t < timeout_s * TICK) begin
+            @(posedge clk); t++;
+        end
+        wait_clks(5);
+    endtask
+
+    // Decode the digit currently shown on a given anode
+    function automatic string seg_char(input logic [6:0] s);
+        case (s)
+            7'b1111001: return "1";
+            7'b0100100: return "2";
+            7'b0110000: return "3";
+            7'b0011001: return "4";
+            7'b1000001: return "U";
+            7'b0100001: return "d";
+            7'b1000000: return "O";
+            7'b1000110: return "C";
+            7'b0111111: return "-";
+            default:    return "?";
+        endcase
+    endfunction
+
+    task automatic read_display(output string s);
+        string d[4];
+        for (int k = 0; k < 16; k++) begin   // one full refresh frame
+            @(posedge clk); #1;
+            for (int a = 0; a < 4; a++)
+                if (an[a] == 1'b0) d[a] = seg_char(seg);
+        end
+        s = {d[3], d[2], d[1], d[0]};
+    endtask
+
+    string disp;
+
+    initial begin
+        // ------------------------------------------------------------------
+        $display("\n=== 1. Power-on reset ===");
+        wait_clks(50);
+        check(dut.CF == 0 && !dut.DS, "starts at floor 1, doors closed");
+        check(led[3:0] == 4'b0001, "LED0 lit for floor 1");
+        read_display(disp);
+        check(disp == "-1-C", $sformatf("display idle = %s (expect -1-C)", disp));
+
+        // ------------------------------------------------------------------
+        $display("\n=== 2. Cabin request to floor 3 ===");
+        IFS = 2'b10;
+        press(BC);
+        check(dut.cabin_pending == 4'b0100, "cabin request for floor 3 latched");
+        read_display(disp);
+        check(disp == "U13C", $sformatf("display moving = %s (expect U13C)", disp));
+        check(led[4] && !led[5], "LED4 (up) on");
+        wait_idle();
+        check(dut.CF == 2, "car now at floor 3");
+        check(stops.size() == 1 && stops[0] == 3, "stopped once, at floor 3");
+
+        // ------------------------------------------------------------------
+        $display("\n=== 3. Invalid hall calls are ignored ===");
+        EFS = 4'b0001;           // floor 1
+        press(BD);                 // floor 1 DOWN is invalid
+        check(dut.hall_down_pending == 0, "floor-1 DOWN call ignored");
+        EFS = 4'b1000;           // floor 4
+        press(BU);                 // floor 4 UP is invalid
+        check(dut.hall_up_pending == 0, "floor-4 UP call ignored");
+        EFS = 4'b0000;
+
+        // ------------------------------------------------------------------
+        $display("\n=== 4. Hall DOWN call from floor 2 ===");
+        stops.delete();
+        EFS = 4'b0010;           // floor 2
+        press(BD);
+        EFS = 4'b0000;
+        wait_clks(5);
+        check(led[5] && !led[4], "LED5 (down) on");
+        wait_idle();
+        check(dut.CF == 1, "car now at floor 2");
+        check(stops.size() == 1 && stops[0] == 2, "served floor 2");
+
+        // ------------------------------------------------------------------
+        $display("\n=== 5. Emergency stop while moving ===");
+        stops.delete();
+        IFS = 2'b11;             // cabin -> floor 4
+        press(BC);
+        wait (dut.car_moving);
+        wait_clks(5);
+        ES = 1;                   // E-stop mid travel (between 2 and 3)
+        wait (dut.DS);
+        check(dut.CF == 2, "stopped at the NEXT floor (3), not mid-shaft");
+        check(dut.cabin_pending[3], "floor-4 request kept in the queue");
+        wait_clks(20 * TICK);
+        check(dut.DS && !dut.car_moving, "doors stay open while E-stop is on");
+        ES = 0;
+        wait_clks(3 * TICK);
+        check(dut.DS, "doors still open 3 s after release");
+        wait_clks(4 * TICK);
+        check(!dut.DS, "doors closed ~5 s after release");
+        wait_idle();
+        check(dut.CF == 3, "resumed and reached floor 4");
+
+        // ------------------------------------------------------------------
+        $display("\n=== 6. Door hold ===");
+        stops.delete();
+        EFS = 4'b1000;           // floor 4 (where the car is) DOWN call
+        press(BD);
+        EFS = 4'b0000;
+        wait (dut.DS);
+        wait_clks(TICK);
+        BTH = 1;                    // hold for 15 s
+        wait_clks(15 * TICK);
+        check(dut.DS, "doors held open while BTNL is held");
+        BTH = 0;
+        wait_clks(3 * TICK);
+        check(dut.DS, "full dwell restarts after release");
+        wait_clks(4 * TICK);
+        check(!dut.DS, "doors close after release + dwell");
+        wait_idle();
+
+        // ------------------------------------------------------------------
+        $display("\n=== 7. Scheduling order (car at 4) ===");
+        // Enter all calls while doors are open at floor 4 so none is missed
+        EFS = 4'b1000; press(BD);          // open doors at floor 4
+        wait (dut.DS);
+        stops.delete();
+        IFS = 2'b00; press(BC);            // cabin to floor 1
+        EFS = 4'b0010; press(BU);          // floor 2 wants UP
+        EFS = 4'b0100; press(BD);          // floor 3 wants DOWN
+        EFS = 4'b0000;
+        read_display(disp);
+        check(disp == "d43O", $sformatf("display doors open = %s (expect d43O)", disp));
+        wait_idle(120);
+        $display("         stop order: %p", stops);
+        check(stops.size() == 3 && stops[0] == 3 && stops[1] == 1 && stops[2] == 2,
+              "order 3 (down) -> 1 (cabin) -> 2 (up call served on the way back)");
+
+        // ------------------------------------------------------------------
+        $display("\n=== 8. Reset button ===");
+        IFS = 2'b11; press(BC);
+        wait (dut.car_moving);
+        press(BR);
+        wait_clks(10);
+        check(dut.CF == 0 && !dut.any_request && !dut.car_moving,
+              "BTNR: back to floor 1, queue cleared");
+
+        // ------------------------------------------------------------------
+        $display("\n==================================");
+        if (errors == 0) $display("ALL TESTS PASSED");
+        else             $display("%0d TEST(S) FAILED", errors);
+        $display("==================================");
+        $finish;
+    end
+
+    initial begin
+        #5_000_000;
+        $display("** TIMEOUT");
+        $finish;
+    end
+endmodule
