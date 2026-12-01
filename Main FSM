@@ -1,0 +1,324 @@
+`timescale 1ns / 1ps
+//////////////////////////////////////////////////////////////////////////////////
+// Module Name: elevator_fsm
+// Description: Main movement / dispatch FSM for the 4-floor elevator.
+//
+// Scheduling is the classic "LOOK" algorithm:
+//   * Keep going in the current direction while there are requests ahead.
+//   * Stop at a floor for a cabin request, or a hall call in the same
+//     direction of travel.
+//   * At the last request in the direction of travel, also pick up a hall
+//     call for the opposite direction, then reverse.
+//
+// Floors are encoded 0..3 internally (displayed as 1..4).
+//
+// Hand-shake with elevator_hold_emergency:
+//   * normal_stop_pulse is pulsed when the car stops to serve a floor; the FSM
+//     then waits for doors_open to rise and fall again (one full door cycle).
+//   * emergency_floor_reached_pulse is driven high whenever the car is NOT
+//     travelling (it is stopped at a floor).  The hold/emergency module only
+//     looks at it in EMERGENCY_TRAVEL, so a level is safe, and it also covers
+//     the corner case where the E-stop switch rises on the very clock the car
+//     arrives.
+//   * The car never starts a trip while dispatch_inhibit or doors_open is high.
+//     A trip already in progress is always finished to the next floor, which
+//     is what emergency_stop_at_next_floor requires.
+//////////////////////////////////////////////////////////////////////////////////
+module elevator_fsm #(
+    parameter int unsigned FLOOR_TRAVEL_TICKS = 2   // tick_1s pulses per floor
+) (
+    input  logic       clk,
+    input  logic       rst,
+    input  logic       tick_1s,
+
+    // From request_manager
+    input  logic [3:0] cabin_pending,
+    input  logic [3:0] hall_up_pending,
+    input  logic [3:0] hall_down_pending,
+
+    // From elevator_hold_emergency
+    input  logic       doors_open,
+    input  logic       emergency_stop_at_next_floor,
+    input  logic       dispatch_inhibit,
+
+    // To elevator_hold_emergency
+    output logic       car_moving,
+    output logic       normal_stop_pulse,
+    output logic       emergency_floor_reached_pulse,
+
+    // To request_manager
+    output logic       service_valid,
+    output logic [1:0] service_floor,
+    output logic       clear_cabin_request,
+    output logic       clear_up_request,
+    output logic       clear_down_request,
+
+    // Status for LEDs / seven-segment display (names from the I/O spec)
+    output logic [1:0] CF,         // current floor, 0-3 = floors 1-4
+    output logic [1:0] MV,         // movement: MV[0] = up, MV[1] = down
+    output logic [1:0] FF,         // future floor (next stop), 0-3 = floors 1-4
+    output logic       FF_valid    // 1 = FF holds a real stop, 0 = nothing queued
+);
+
+    localparam int unsigned TRAVEL_W =
+        (FLOOR_TRAVEL_TICKS <= 1) ? 1 : $clog2(FLOOR_TRAVEL_TICKS);
+
+    typedef enum logic [1:0] {
+        S_STOPPED,      // at a floor, doors closed, deciding what to do
+        S_MOVING,       // travelling between two floors
+        S_DOOR_CYCLE    // waiting for the door open/close cycle to finish
+    } state_t;
+
+    typedef enum logic [1:0] {
+        DIR_IDLE,
+        DIR_UP,
+        DIR_DOWN
+    } dir_t;
+
+    state_t               state,      state_n;
+    dir_t                 dir,        dir_n;
+    logic [1:0]           floor_q,    floor_n;
+    logic [TRAVEL_W-1:0]  travel_cnt, travel_cnt_n;
+    logic                 saw_open,   saw_open_n;
+
+    // -------------------------------------------------------------------------
+    // Request summaries relative to the current floor
+    // -------------------------------------------------------------------------
+    logic [3:0] any_req;
+    logic [3:0] above_mask, below_mask;
+    logic       req_above, req_below;
+    logic       here_cabin, here_up, here_down;
+    logic       travel_done;
+
+    always_comb begin
+        any_req = cabin_pending | hall_up_pending | hall_down_pending;
+        for (int i = 0; i < 4; i++) begin
+            above_mask[i] = (i > int'(floor_q));
+            below_mask[i] = (i < int'(floor_q));
+        end
+    end
+
+    assign req_above  = |(any_req & above_mask);
+    assign req_below  = |(any_req & below_mask);
+    assign here_cabin = cabin_pending[floor_q];
+    assign here_up    = hall_up_pending[floor_q];
+    assign here_down  = hall_down_pending[floor_q];
+
+    assign travel_done = tick_1s &&
+                         (travel_cnt == TRAVEL_W'(FLOOR_TRAVEL_TICKS - 1));
+
+    // -------------------------------------------------------------------------
+    // Next-state logic
+    // -------------------------------------------------------------------------
+    always_comb begin
+        state_n             = state;
+        dir_n               = dir;
+        floor_n             = floor_q;
+        travel_cnt_n        = travel_cnt;
+        saw_open_n          = saw_open;
+
+        service_valid       = 1'b0;
+        service_floor       = floor_q;
+        clear_cabin_request = 1'b0;
+        clear_up_request    = 1'b0;
+        clear_down_request  = 1'b0;
+        normal_stop_pulse   = 1'b0;
+
+        case (state)
+            // -----------------------------------------------------------------
+            S_STOPPED: begin
+                travel_cnt_n = '0;
+
+                // Never dispatch while the doors are open or during an
+                // emergency.  Requests stay queued.
+                if (!doors_open && !dispatch_inhibit) begin
+                    case (dir)
+                        DIR_UP: begin
+                            if (here_cabin || here_up || (here_down && !req_above)) begin
+                                // Serve this floor
+                                service_valid       = 1'b1;
+                                normal_stop_pulse   = 1'b1;
+                                clear_cabin_request = 1'b1;
+                                clear_up_request    = 1'b1;
+                                if (!req_above) begin
+                                    // Top of this sweep: pick up DOWN callers too
+                                    clear_down_request = 1'b1;
+                                    if (here_down) dir_n = DIR_DOWN;
+                                end
+                                saw_open_n = 1'b0;
+                                state_n    = S_DOOR_CYCLE;
+                            end
+                            else if (req_above) begin
+                                state_n = S_MOVING;
+                            end
+                            else if (req_below) begin
+                                dir_n = DIR_DOWN;
+                            end
+                            else begin
+                                dir_n = DIR_IDLE;
+                            end
+                        end
+
+                        DIR_DOWN: begin
+                            if (here_cabin || here_down || (here_up && !req_below)) begin
+                                service_valid       = 1'b1;
+                                normal_stop_pulse   = 1'b1;
+                                clear_cabin_request = 1'b1;
+                                clear_down_request  = 1'b1;
+                                if (!req_below) begin
+                                    // Bottom of this sweep: pick up UP callers too
+                                    clear_up_request = 1'b1;
+                                    if (here_up) dir_n = DIR_UP;
+                                end
+                                saw_open_n = 1'b0;
+                                state_n    = S_DOOR_CYCLE;
+                            end
+                            else if (req_below) begin
+                                state_n = S_MOVING;
+                            end
+                            else if (req_above) begin
+                                dir_n = DIR_UP;
+                            end
+                            else begin
+                                dir_n = DIR_IDLE;
+                            end
+                        end
+
+                        default: begin // DIR_IDLE: serve this floor first, then travel
+                            if (here_cabin || here_up)  dir_n = DIR_UP;
+                            else if (here_down)         dir_n = DIR_DOWN;
+                            else if (req_above)         dir_n = DIR_UP;
+                            else if (req_below)         dir_n = DIR_DOWN;
+                        end
+                    endcase
+                end
+            end
+
+            // -----------------------------------------------------------------
+            S_MOVING: begin
+                if (tick_1s) begin
+                    if (travel_done) begin
+                        travel_cnt_n = '0;
+                        if (dir == DIR_UP && floor_q != 2'd3)
+                            floor_n = floor_q + 2'd1;
+                        else if (dir == DIR_DOWN && floor_q != 2'd0)
+                            floor_n = floor_q - 2'd1;
+                        // Arrived: S_STOPPED decides whether to stop or keep
+                        // going.  An E-stop in progress is handled by the
+                        // hold/emergency module (it sees car_moving fall).
+                        state_n = S_STOPPED;
+                    end
+                    else begin
+                        travel_cnt_n = travel_cnt + 1'b1;
+                    end
+                end
+            end
+
+            // -----------------------------------------------------------------
+            S_DOOR_CYCLE: begin
+                if (doors_open)
+                    saw_open_n = 1'b1;
+                else if (saw_open)
+                    state_n = S_STOPPED;   // doors have opened and closed again
+            end
+
+            default: state_n = S_STOPPED;
+        endcase
+    end
+
+    // -------------------------------------------------------------------------
+    // Registers
+    // -------------------------------------------------------------------------
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            state      <= S_STOPPED;
+            dir        <= DIR_IDLE;
+            floor_q    <= 2'd0;          // reset to floor 1
+            travel_cnt <= '0;
+            saw_open   <= 1'b0;
+        end
+        else begin
+            state      <= state_n;
+            dir        <= dir_n;
+            floor_q    <= floor_n;
+            travel_cnt <= travel_cnt_n;
+            saw_open   <= saw_open_n;
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // Outputs
+    // -------------------------------------------------------------------------
+    assign car_moving                    = (state == S_MOVING);
+    assign emergency_floor_reached_pulse = (state != S_MOVING);
+    assign CF                            = floor_q;
+    assign MV                            = {(dir == DIR_DOWN), (dir == DIR_UP)};
+
+    // -------------------------------------------------------------------------
+    // "Future floor": the next floor the car will stop at.
+    // -------------------------------------------------------------------------
+    // Next stop scanning upward from 'start': nearest cabin/UP call, otherwise
+    // the highest DOWN call (the reversal point).  Returns {valid, floor}.
+    function automatic logic [2:0] scan_up(input int start,
+                                           input logic [3:0] c,
+                                           input logic [3:0] u,
+                                           input logic [3:0] d);
+        logic [2:0] r;
+        r = 3'b000;
+        for (int i = 0; i < 4; i++)
+            if (i >= start && d[i]) r = {1'b1, 2'(i)};      // highest wins
+        for (int i = 3; i >= 0; i--)
+            if (i >= start && (c[i] || u[i])) r = {1'b1, 2'(i)}; // lowest wins
+        return r;
+    endfunction
+
+    function automatic logic [2:0] scan_down(input int start,
+                                             input logic [3:0] c,
+                                             input logic [3:0] u,
+                                             input logic [3:0] d);
+        logic [2:0] r;
+        r = 3'b000;
+        for (int i = 3; i >= 0; i--)
+            if (i <= start && u[i]) r = {1'b1, 2'(i)};      // lowest wins
+        for (int i = 0; i < 4; i++)
+            if (i <= start && (c[i] || d[i])) r = {1'b1, 2'(i)}; // highest wins
+        return r;
+    endfunction
+
+    always_comb begin
+        logic [2:0] t;
+        int         fl;
+        fl = int'(floor_q);
+        t  = 3'b000;
+
+        if (state == S_MOVING && emergency_stop_at_next_floor) begin
+            // E-stop: the next floor in the direction of travel
+            t = {1'b1, (dir == DIR_DOWN) ? floor_q - 2'd1 : floor_q + 2'd1};
+        end
+        else begin
+            case (dir)
+                DIR_UP: begin
+                    t = scan_up((state == S_MOVING) ? fl + 1 : fl,
+                                cabin_pending, hall_up_pending, hall_down_pending);
+                    if (!t[2])
+                        t = scan_down(fl, cabin_pending, hall_up_pending, hall_down_pending);
+                end
+                DIR_DOWN: begin
+                    t = scan_down((state == S_MOVING) ? fl - 1 : fl,
+                                  cabin_pending, hall_up_pending, hall_down_pending);
+                    if (!t[2])
+                        t = scan_up(fl, cabin_pending, hall_up_pending, hall_down_pending);
+                end
+                default: begin
+                    t = scan_up(fl, cabin_pending, hall_up_pending, hall_down_pending);
+                    if (!t[2])
+                        t = scan_down(fl, cabin_pending, hall_up_pending, hall_down_pending);
+                end
+            endcase
+        end
+
+        FF_valid = t[2];
+        FF       = t[1:0];
+    end
+
+endmodule
